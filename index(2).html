@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PaddleOCR GPS - Local Browser OCR</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:Arial,sans-serif;background:#f3f4f6;color:#111827}
+header{position:sticky;top:0;z-index:5;background:#fff;padding:14px;border-bottom:1px solid #ddd}
+h2{margin:0 0 5px;font-size:19px}.muted{font-size:12px;color:#6b7280}
+main{padding:12px;max-width:1000px;margin:auto}
+.box{background:#fff;border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:0 1px 4px #0001}
+button,input,select{font:inherit}
+button{border:0;border-radius:10px;padding:11px 14px;background:#0b57d0;color:#fff;font-weight:600}
+button.secondary{background:#374151}button:disabled{opacity:.5}
+input[type=file]{width:100%;margin:10px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.progress{height:10px;background:#e5e7eb;border-radius:99px;overflow:hidden;margin-top:8px}
+.bar{height:100%;width:0;background:#0b57d0;transition:.2s}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px}
+.card{background:#fff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb}
+.card img{width:100%;height:200px;object-fit:cover;background:#eee}
+.info{padding:10px;font-size:13px;line-height:1.55}
+.status{font-weight:700}.ok{color:#087f23}.bad{color:#b42318}.wait{color:#6b7280}
+.raw{white-space:pre-wrap;background:#f8fafc;padding:8px;border-radius:8px;margin-top:7px;font-size:11px}
+.score{font-size:11px;color:#6b7280}
+pre{white-space:pre-wrap;word-break:break-word;background:#111827;color:#e5e7eb;padding:10px;border-radius:10px;font-size:11px}
+</style>
+</head>
+<body>
+<header>
+  <h2>📍 PaddleOCR GPS — Browser</h2>
+  <div class="muted">PP-OCRv5 • OCR berjalan di browser • foto tidak dikirim ke OCR server</div>
+</header>
+
+<main>
+<section class="box">
+  <b>1. Pilih foto</b>
+  <input id="files" type="file" accept="image/*" multiple>
+  <div class="row">
+    <button id="start" disabled>▶ Mulai OCR</button>
+    <button id="clear" class="secondary">Bersihkan</button>
+  </div>
+  <div id="count" class="muted" style="margin-top:8px">Belum ada foto.</div>
+  <div class="progress"><div id="bar" class="bar"></div></div>
+  <div id="progress" class="muted" style="margin-top:6px"></div>
+</section>
+
+<section class="box">
+  <b>Status engine</b>
+  <div id="engineStatus" class="muted" style="margin-top:6px">Belum diinisialisasi.</div>
+  <pre id="engineInfo" style="display:none"></pre>
+</section>
+
+<section id="results" class="grid"></section>
+</main>
+
+<script type="module">
+/*
+ * REAL PaddleOCR.js SDK
+ * Official package:
+ * @paddleocr/paddleocr-js
+ *
+ * This browser build is loaded through esm.sh so this single HTML
+ * can be tested without running npm on the Android phone.
+ */
+import { PaddleOCR } from "https://esm.sh/@paddleocr/paddleocr-js@0.4.2?bundle";
+
+const $ = s => document.querySelector(s);
+const filesEl = $("#files");
+const start = $("#start");
+const clear = $("#clear");
+const results = $("#results");
+const count = $("#count");
+const bar = $("#bar");
+const progress = $("#progress");
+const engineStatus = $("#engineStatus");
+const engineInfo = $("#engineInfo");
+
+let files = [];
+let ocr = null;
+
+function esc(s){
+  return String(s ?? "").replace(/[&<>"']/g,m=>({
+    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+  }[m]));
+}
+
+/*
+ * Watermark parser.
+ * The OCR result may split the date/time/coordinates into several lines,
+ * so all recognized text is joined before parsing.
+ */
+function parseOCR(text){
+  const normalized = text
+    .replace(/[|]/g," ")
+    .replace(/,/g,".")
+    .replace(/\s+/g," ")
+    .trim();
+
+  const timeMatch = normalized.match(
+    /\b([01]?\d|2[0-3])\s*[:.]\s*([0-5]\d)(?:\s*[:.]\s*([0-5]\d))?\b/
+  );
+  const time = timeMatch
+    ? `${String(timeMatch[1]).padStart(2,"0")}:${timeMatch[2]}${timeMatch[3] ? ":"+timeMatch[3] : ""}`
+    : "";
+
+  // Prefer a coordinate followed by N/S.
+  let lat = "";
+  let lon = "";
+
+  const latM = normalized.match(
+    /(-?\d{1,2}\.\d{3,8})\s*(?:°\s*)?([NS])\b/i
+  );
+  const lonM = normalized.match(
+    /(-?\d{2,3}\.\d{3,8})\s*(?:°\s*)?([EW])\b/i
+  );
+
+  if(latM){
+    const n = Math.abs(Number(latM[1]));
+    lat = (latM[2].toUpperCase()==="S" ? -n : n).toFixed(6);
+  }
+  if(lonM){
+    const n = Math.abs(Number(lonM[1]));
+    lon = (lonM[2].toUpperCase()==="W" ? -n : n).toFixed(6);
+  }
+
+  // Fallback for negative/positive decimal coordinates without N/S/E/W.
+  if(!lat || !lon){
+    const nums = normalized.match(/-?\d{1,3}\.\d{3,8}/g) || [];
+    const vals = nums.map(Number).filter(Number.isFinite);
+    if(!lat){
+      const v = vals.find(x=>Math.abs(x)<=90);
+      if(v !== undefined) lat = v.toFixed(6);
+    }
+    if(!lon){
+      const v = vals.find(x=>Math.abs(x)>90 && Math.abs(x)<=180);
+      if(v !== undefined) lon = v.toFixed(6);
+    }
+  }
+
+  const validLat = lat !== "" && Number(lat)>=-90 && Number(lat)<=90;
+  const validLon = lon !== "" && Number(lon)>=-180 && Number(lon)<=180;
+
+  return {
+    time,
+    lat: validLat ? lat : "",
+    lon: validLon ? lon : "",
+    raw: normalized
+  };
+}
+
+function makeCard(file,index){
+  const url = URL.createObjectURL(file);
+  const id = "r"+index;
+  results.insertAdjacentHTML("beforeend",`
+    <article class="card" id="${id}">
+      <img src="${url}" alt="">
+      <div class="info">
+        <b>${index+1}. ${esc(file.name)}</b>
+        <div class="status wait">Menunggu...</div>
+        <div class="data"></div>
+      </div>
+    </article>`);
+  return {el:document.getElementById(id),url};
+}
+
+async function initOCR(){
+  if(ocr) return ocr;
+
+  engineStatus.textContent = "⏳ Memuat PaddleOCR.js + PP-OCRv5...";
+  /*
+   * Official PaddleOCR.js browser SDK.
+   * WASM is deliberately selected first for Android compatibility.
+   * worker=true keeps inference away from the UI thread.
+   */
+  ocr = await PaddleOCR.create({
+    lang: "en",
+    ocrVersion: "PP-OCRv5",
+    worker: true,
+    textDetectionBatchSize: 1,
+    textRecognitionBatchSize: 4,
+    ortOptions: {
+      backend: "wasm",
+      wasmPaths: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.2/dist/",
+      numThreads: 2,
+      simd: true
+    }
+  });
+
+  const summary = ocr.getInitializationSummary
+    ? ocr.getInitializationSummary()
+    : null;
+
+  engineStatus.innerHTML = "✅ <b>PaddleOCR.js siap.</b> PP-OCRv5 / WASM";
+  if(summary){
+    engineInfo.style.display = "block";
+    engineInfo.textContent = JSON.stringify(summary,null,2);
+  }
+  return ocr;
+}
+
+filesEl.addEventListener("change",()=>{
+  files = [...filesEl.files];
+  count.textContent = files.length ? `${files.length} foto dipilih.` : "Belum ada foto.";
+  start.disabled = !files.length;
+  results.innerHTML = "";
+  bar.style.width = "0%";
+  progress.textContent = "";
+});
+
+clear.addEventListener("click",()=>{
+  files = [];
+  filesEl.value = "";
+  results.innerHTML = "";
+  count.textContent = "Belum ada foto.";
+  start.disabled = true;
+  bar.style.width = "0%";
+  progress.textContent = "";
+});
+
+start.addEventListener("click", async ()=>{
+  if(!files.length) return;
+
+  start.disabled = true;
+  results.innerHTML = "";
+  const cards = files.map(makeCard);
+
+  try{
+    await initOCR();
+  }catch(err){
+    engineStatus.innerHTML = "❌ Gagal memuat PaddleOCR.js";
+    engineInfo.style.display = "block";
+    engineInfo.textContent = err?.stack || String(err);
+    start.disabled = false;
+    return;
+  }
+
+  for(let i=0;i<files.length;i++){
+    const card = cards[i].el;
+    const status = card.querySelector(".status");
+    const data = card.querySelector(".data");
+
+    status.textContent = "⏳ OCR...";
+    status.className = "status wait";
+
+    try{
+      /*
+       * Official predict() API accepts File/Blob.
+       * It returns OcrResult[]; one File => one result.
+       */
+      const [result] = await ocr.predict(files[i], {
+        textDetLimitSideLen: 960,
+        textRecScoreThresh: 0.35
+      });
+
+      const items = result?.items || [];
+      const rawText = items.map(x => x.text).join("\n");
+      const parsed = parseOCR(rawText);
+      const avgScore = items.length
+        ? items.reduce((s,x)=>s+(Number(x.score)||0),0)/items.length
+        : 0;
+
+      const good = parsed.time && parsed.lat && parsed.lon;
+
+      status.textContent = good ? "✓ Berhasil" : "⚠ Perlu diperiksa";
+      status.className = "status " + (good ? "ok" : "bad");
+
+      data.innerHTML = `
+        <div>🕐 <b>${esc(parsed.time || "-")}</b></div>
+        <div>📍 <b>${esc(parsed.lat || "-")}</b>, <b>${esc(parsed.lon || "-")}</b></div>
+        <div class="score">OCR lines: ${items.length} • avg score: ${(avgScore*100).toFixed(1)}%</div>
+        <div class="raw">${esc(rawText || "(tidak ada teks)")}</div>`;
+
+    }catch(err){
+      status.textContent = "⚠ Gagal OCR";
+      status.className = "status bad";
+      data.innerHTML = `<div class="raw">${esc(err?.stack || err)}</div>`;
+    }
+
+    const done = i+1;
+    bar.style.width = (done/files.length*100) + "%";
+    progress.textContent = `Memproses ${done} / ${files.length}`;
+  }
+
+  progress.textContent += " — selesai";
+  start.disabled = false;
+});
+</script>
+</body>
+</html>
